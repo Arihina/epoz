@@ -95,5 +95,11 @@ def make_counter(repo_id: str | None) -> TokenCounter:
                 "не удалось загрузить токенайзер %r (%s), "
                 "переключаюсь на эвристический подсчёт",
                 repo_id, e,
+                extra={
+                    "event": "tokenizer.fallback",
+                    "repo": repo_id,
+                    "status": "fallback",
+                    "error_kind": type(e).__name__,
+                },
             )
     return CachedCounter(HeuristicCounter())

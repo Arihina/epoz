@@ -9,9 +9,12 @@
 
 from __future__ import annotations
 
+import logging
 import re
 
 from qdrant_client import QdrantClient, models
+
+logger = logging.getLogger("epoz.glossary")
 
 _GLOSSARY_UNIT_TYPE = "glossary"
 
@@ -89,7 +92,16 @@ class Glossary:
                 if offset is None:
                     break
         except Exception as exc:
-            print(f"[glossary] Ошибка загрузки глоссария: {exc}")
+            logger.warning(
+                "glossary load failed",
+                extra={
+                    "event": "glossary.load",
+                    "collection": collection,
+                    "status": "error",
+                    "error_kind": type(exc).__name__,
+                    "detail": str(exc)[:300],
+                },
+            )
 
     def lookup(self, query: str) -> list[dict]:
         """0 или 1 определение термина, если он явно назван в вопросе."""

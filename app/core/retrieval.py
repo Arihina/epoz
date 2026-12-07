@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
 import re
 import threading
+import time
 
 from qdrant_client import QdrantClient, models
 
@@ -13,6 +15,8 @@ from app.core.glossary import Glossary
 QDRANT_URL = settings.qdrant_url
 QDRANT_COLLECTION = settings.QDRANT_COLLECTION
 EMBED_MODEL = settings.EMBED_MODEL
+
+logger = logging.getLogger("epoz.retrieval")
 
 
 RETRIEVAL_TOP_K = 10
@@ -96,14 +100,30 @@ def get_embed_model() -> BgeM3Embedder:
     with _embed_lock:
         if _embed_model is None:
             get_qdrant()
-            print(
-                f"[retrieval] Загрузка эмбеддера {EMBED_MODEL} "
-                f"на {settings.EMBED_DEVICE}"
+            logger.info(
+                "loading embedder",
+                extra={
+                    "event": "embed.load",
+                    "model": EMBED_MODEL,
+                    "device": settings.EMBED_DEVICE,
+                },
             )
+            started = time.perf_counter()
             _embed_model = BgeM3Embedder(
                 EMBED_MODEL,
                 local_files_only=settings.EMBED_LOCAL_FILES_ONLY,
                 device=settings.EMBED_DEVICE,
+            )
+            logger.info(
+                "embedder loaded",
+                extra={
+                    "event": "embed.load",
+                    "model": EMBED_MODEL,
+                    "device": settings.EMBED_DEVICE,
+                    "status": "ok",
+                    "duration_ms": round(
+                        (time.perf_counter() - started) * 1000, 1),
+                },
             )
     return _embed_model
 
@@ -119,9 +139,13 @@ def get_reranker() -> Reranker | None:
         if not _reranker_checked:
             if settings.RERANK_ENABLED:
                 try:
-                    print(
-                        f"[retrieval] Загрузка реранкера {settings.RERANK_MODEL} "
-                        f"на {settings.EMBED_DEVICE}"
+                    logger.info(
+                        "loading reranker",
+                        extra={
+                            "event": "rerank.load",
+                            "model": settings.RERANK_MODEL,
+                            "device": settings.EMBED_DEVICE,
+                        },
                     )
                     _reranker = Reranker(
                         settings.RERANK_MODEL,
@@ -129,9 +153,15 @@ def get_reranker() -> Reranker | None:
                         device=settings.EMBED_DEVICE,
                     )
                 except Exception as exc:
-                    print(
-                        "[retrieval] Reranker недоступен, "
-                        f"переранжирование отключено: {exc}"
+                    logger.warning(
+                        "reranker unavailable, reranking disabled",
+                        extra={
+                            "event": "rerank.load",
+                            "model": settings.RERANK_MODEL,
+                            "status": "error",
+                            "error_kind": type(exc).__name__,
+                            "detail": str(exc)[:300],
+                        },
                     )
                     _reranker = None
             _reranker_checked = True
@@ -198,11 +228,24 @@ def _hybrid_search(query: str, limit: int) -> list[DocResult]:
     embed_model = get_embed_model()
     qdrant = get_qdrant()
 
+    started = time.perf_counter()
     try:
         dense_vecs, sparse_vecs = embed_model.encode([query])
     except Exception as exc:
-        print(f"[retrieval] Ошибка эмбеддинга запроса: {exc}")
+        logger.warning(
+            "query embedding failed",
+            extra={
+                "event": "embed.call",
+                "model": EMBED_MODEL,
+                "status": "error",
+                "error_kind": type(exc).__name__,
+                "detail": str(exc)[:300],
+                "duration_ms": round(
+                    (time.perf_counter() - started) * 1000, 1),
+            },
+        )
         return []
+    embed_ms = round((time.perf_counter() - started) * 1000, 1)
 
     prefetch = [
         models.Prefetch(
@@ -224,6 +267,7 @@ def _hybrid_search(query: str, limit: int) -> list[DocResult]:
             limit=limit,
         ))
 
+    search_started = time.perf_counter()
     try:
         raw = qdrant.query_points(
             collection_name=QDRANT_COLLECTION,
@@ -233,7 +277,19 @@ def _hybrid_search(query: str, limit: int) -> list[DocResult]:
             with_payload=True,
         )
     except Exception as exc:
-        print(f"[retrieval] Qdrant query error: {exc}")
+        logger.warning(
+            "qdrant query failed",
+            extra={
+                "event": "qdrant.search",
+                "collection": QDRANT_COLLECTION,
+                "limit": limit,
+                "status": "error",
+                "error_kind": type(exc).__name__,
+                "detail": str(exc)[:300],
+                "duration_ms": round(
+                    (time.perf_counter() - search_started) * 1000, 1),
+            },
+        )
         return []
 
     results: list[DocResult] = []
@@ -243,6 +299,20 @@ def _hybrid_search(query: str, limit: int) -> list[DocResult]:
         if not text:
             continue
         results.append(_to_result(point.id, text, meta, float(point.score)))
+    logger.info(
+        "qdrant search",
+        extra={
+            "event": "qdrant.search",
+            "collection": QDRANT_COLLECTION,
+            "limit": limit,
+            "candidates": len(results),
+            "sparse": bool(sparse),
+            "status": "ok",
+            "embed_ms": embed_ms,
+            "duration_ms": round(
+                (time.perf_counter() - search_started) * 1000, 1),
+        },
+    )
     return results
 
 
@@ -283,6 +353,7 @@ def _rerank(
 
 
 def retrieve(query: str, top_k: int = RETRIEVAL_TOP_K) -> list[DocResult]:
+    started = time.perf_counter()
     get_embed_model()
     reranker = get_reranker()
 
@@ -301,4 +372,18 @@ def retrieve(query: str, top_k: int = RETRIEVAL_TOP_K) -> list[DocResult]:
     for r in deduped:
         r.pop("_meta", None)
 
-    return deduped[:top_k]
+    result = deduped[:top_k]
+    logger.info(
+        "retrieval finished",
+        extra={
+            "event": "retrieval.done",
+            "collection": QDRANT_COLLECTION,
+            "top_k": top_k,
+            "candidates": len(candidates),
+            "results": len(result),
+            "rerank": reranker is not None,
+            "status": "ok",
+            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+        },
+    )
+    return result

@@ -1,6 +1,8 @@
 from __future__ import annotations
-from typing import Generator
+import logging
 import re
+import time
+from typing import Generator
 
 import ollama
 
@@ -11,6 +13,8 @@ from app.core.context import build_prompt, build_generation_prompt
 
 OLLAMA_HOST = settings.OLLAMA_HOST
 OLLAMA_MODEL = settings.OLLAMA_MODEL
+
+logger = logging.getLogger("epoz.llm")
 
 _client = ollama.Client(host=OLLAMA_HOST)
 
@@ -135,6 +139,7 @@ def _rewrite_query(question: str, history: list[tuple[str, str]]) -> str:
         history=_format_history(history),
         question=question,
     )
+    started = time.perf_counter()
     try:
         resp = _client.chat(
             model=OLLAMA_MODEL,
@@ -142,9 +147,32 @@ def _rewrite_query(question: str, history: list[tuple[str, str]]) -> str:
             stream=False,
         )
         rewritten = (resp.get("message", {}).get("content") or "").strip()
+        logger.info(
+            "llm query rewrite",
+            extra={
+                "event": "llm.call",
+                "model": OLLAMA_MODEL,
+                "operation": "rewrite",
+                "status": "ok",
+                "duration_ms": round(
+                    (time.perf_counter() - started) * 1000, 1),
+            },
+        )
         return rewritten or question
     except Exception as exc:
-        print(f"[llm] Ошибка переписывания запроса: {exc}")
+        logger.warning(
+            "llm query rewrite failed",
+            extra={
+                "event": "llm.call",
+                "model": OLLAMA_MODEL,
+                "operation": "rewrite",
+                "status": "error",
+                "error_kind": type(exc).__name__,
+                "detail": str(exc)[:300],
+                "duration_ms": round(
+                    (time.perf_counter() - started) * 1000, 1),
+            },
+        )
         return question
 
 
@@ -178,7 +206,22 @@ def build(question, history, instructions, documents):
         history_min_tokens=settings.HISTORY_MIN_TOKENS,
         overflow=settings.DOCUMENT_OVERFLOW,
     )
-    print(f"[llm] {built.stats.as_log()}")
+    logger.info(
+        "prompt built",
+        extra={
+            "event": "prompt.build",
+            "num_ctx": built.stats.num_ctx,
+            "prompt_tokens": built.stats.prompt_tokens,
+            "reserved_output": built.stats.reserved_output,
+            "documents": built.stats.documents,
+            "truncated": built.stats.truncated,
+            "document_tokens": built.stats.document_tokens,
+            "history_kept": built.stats.history_kept,
+            "history_total": built.stats.history_total,
+            "history_budget": built.stats.history_budget,
+            "counter": built.stats.counter,
+        },
+    )
     return built.prompt, built.sources, retrieved
 
 
@@ -186,29 +229,58 @@ def stream_answer(
     prompt: str,
     options: dict | None = None,
 ) -> Generator[tuple[str, dict | None], None, None]:
-    """LLM-стрим по готовому промпту. Yields (token, usage)."""
-    stream = _client.chat(
-        model=OLLAMA_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        stream=True,
-        options=options or None,
-    )
+    """LLM-стрим по готовому промпту. Yields (token, usage).
+
+    `event="llm.call"` пишется по завершении стрима (в т.ч. при обрыве
+    клиентом) и не содержит ни промпта, ни ответа — только тайминги, модель
+    и usage.
+    """
+    started = time.perf_counter()
     prompt_tokens = 0
     completion_tokens = 0
-    for chunk in stream:
-        token: str = chunk["message"]["content"]
-        if token:
-            yield token, None
-        if chunk.get("done"):
-            prompt_tokens = chunk.get("prompt_eval_count", 0) or 0
-            completion_tokens = chunk.get("eval_count", 0) or 0
+    status = "ok"
+    error_kind: str | None = None
+    try:
+        stream = _client.chat(
+            model=OLLAMA_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            stream=True,
+            options=options or None,
+        )
+        for chunk in stream:
+            token: str = chunk["message"]["content"]
+            if token:
+                yield token, None
+            if chunk.get("done"):
+                prompt_tokens = chunk.get("prompt_eval_count", 0) or 0
+                completion_tokens = chunk.get("eval_count", 0) or 0
 
-    usage = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-    }
-    yield "", usage
+        usage = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+        yield "", usage
+    except GeneratorExit:
+        status = "cancelled"
+        raise
+    except Exception as exc:
+        status = "error"
+        error_kind = type(exc).__name__
+        raise
+    finally:
+        extra = {
+            "event": "llm.call",
+            "model": OLLAMA_MODEL,
+            "operation": "chat",
+            "status": status,
+            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }
+        if error_kind is not None:
+            extra["error_kind"] = error_kind
+        logger.info("llm call finished", extra=extra)
 
 
 def generate_document_markdown(template_markdown, template_filename, instructions, options=None):

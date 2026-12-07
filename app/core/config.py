@@ -7,6 +7,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     ENV: str = "dev"
 
+    LOG_LEVEL: str = "INFO"
+
     INTERNAL_AUTH_MODE: Literal["off", "token", "assertion"] = "token"
     MASTER_INTERNAL_TOKEN: str | None = None
     MASTER_ASSERTION_PUBLIC_KEY: str | None = None

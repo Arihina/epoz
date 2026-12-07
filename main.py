@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -15,6 +16,16 @@ from app.api.responses import router as responses_router
 from app.api.sources import router as sources_router
 from app.core.config import settings
 from app.core.platform_security import install_internal_auth
+from logging_setup import setup_logging
+
+
+setup_logging(
+    service=settings.AGENT_ID,
+    log_level=settings.LOG_LEVEL,
+    env=settings.ENV,
+)
+
+logger = logging.getLogger("epoz.startup")
 
 
 @asynccontextmanager
@@ -22,11 +33,27 @@ async def lifespan(app: FastAPI):
     try:
         await recover_stuck_files()
     except Exception as exc:
-        print(f"[files] reaper при старте не отработал: {exc}")
+        logger.error(
+            "reaper файлов при старте не отработал",
+            extra={
+                "event": "startup.reaper",
+                "task": "files",
+                "error_kind": type(exc).__name__,
+                "detail": str(exc)[:300],
+            },
+        )
     try:
         await recover_stuck_generations()
     except Exception as exc:
-        print(f"[documents] reaper при старте не отработал: {exc}")
+        logger.error(
+            "reaper генераций при старте не отработал",
+            extra={
+                "event": "startup.reaper",
+                "task": "documents",
+                "error_kind": type(exc).__name__,
+                "detail": str(exc)[:300],
+            },
+        )
     yield
 
 
@@ -129,4 +156,6 @@ if __name__ == "__main__":
         port=8001,
         reload=not settings.is_prod,
         timeout_keep_alive=300,
+        log_config=None,
+        access_log=False,
     )

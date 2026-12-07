@@ -8,11 +8,13 @@
 Реализовано чистыми ASGI-middleware, без `BaseHTTPMiddleware`: epoz отдаёт
 SSE-стримы (chat/responses), а `BaseHTTPMiddleware` исторически их ломает.
 
-Порядок middleware (outermost -> innermost):
-    RequestContextMiddleware -> InternalAuthMiddleware -> CORS -> router
+Порядок middleware (outermost -> innermost), см. `install_internal_auth`:
+    RequestContextMiddleware -> InternalAuthMiddleware -> router
+    (в `create_app` снаружи добавляется ещё CORS)
 
-`RequestContextMiddleware` самый внешний: `request_id` доступен даже на
-401 от `InternalAuthMiddleware`, а access-лог пишется для каждого HTTP-запроса.
+`RequestContextMiddleware` внешний по отношению к auth: `request_id` доступен
+даже на 401 от `InternalAuthMiddleware`, а access-лог пишется для каждого
+HTTP-запроса.
 """
 
 from __future__ import annotations
@@ -28,6 +30,9 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from log_context import (current_user_id, set_current_agent,
+                         set_current_user, set_request_id)
+
 # Заголовок, которым master доказывает агенту своё авторство.
 INTERNAL_TOKEN_HEADER = "X-Internal-Token"
 # Пользователь из проверенного JWT/sub (уже провалидирован master).
@@ -41,7 +46,16 @@ MIN_PROD_TOKEN_LENGTH = 32
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
+# UUID и длинные hex-хвосты в пути (id чата/файла/документа) — не часть
+# маршрута: в логах они нормализуются, иначе каждый id создаёт свой путь.
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+
 logger = logging.getLogger("epoz.internal_auth")
+#: Access-лог — отдельное имя: его ищут независимо от предупреждений auth.
+access_logger = logging.getLogger("epoz.access")
 
 
 def new_request_id() -> str:
@@ -85,6 +99,11 @@ def _safe_log_value(value: object, limit: int = 512) -> str:
     return "".join(ch if ch.isprintable() else "?" for ch in text)
 
 
+def normalize_path(path: str) -> str:
+    """Свернуть id в пути: /v1/conversations/<uuid>/messages -> {id}."""
+    return _LONG_HEX_RE.sub("{id}", _UUID_RE.sub("{id}", path))
+
+
 class InternalAuthMiddleware:
     """Проверка X-Internal-Token и валидация X-User-Id как UUID.
 
@@ -126,6 +145,8 @@ class InternalAuthMiddleware:
                 )
                 return
             scope.setdefault("state", {})["user_id"] = parsed
+            # user_id попадает в логи только после проверки (см. log_context).
+            set_current_user(str(parsed))
             await self.app(scope, receive, send)
             return
 
@@ -156,6 +177,7 @@ class InternalAuthMiddleware:
             return
 
         scope.setdefault("state", {})["user_id"] = parsed
+        set_current_user(str(parsed))
         await self.app(scope, receive, send)
 
     @staticmethod
@@ -178,7 +200,12 @@ class InternalAuthMiddleware:
 
 
 class RequestContextMiddleware:
-    """Чистый ASGI-middleware: request_id + access-лог."""
+    """Чистый ASGI-middleware: request-scoped контекст + access-лог.
+
+    Внешний по отношению к `InternalAuthMiddleware` (регистрируется последним),
+    поэтому `event="http.request"` пишется и на 401, и на ошибки роутера.
+    Тело не буферизуется: считаем только его длину по ASGI-сообщениям.
+    """
 
     def __init__(self, app: ASGIApp, settings) -> None:
         self.app = app
@@ -192,46 +219,60 @@ class RequestContextMiddleware:
 
         incoming = Headers(scope=scope).get(REQUEST_ID_HEADER)
         request_id = normalize_request_id(incoming)
-        # request.state читает именно scope["state"]; middleware выполняется
-        # до Router, поэтому словарь создаём сами.
+
         scope.setdefault("state", {})["request_id"] = request_id
 
+        set_request_id(request_id)
+
+        set_current_user(None)
+        set_current_agent(self.agent_id)
+
         status = 500
+        bytes_out = 0
         started = time.perf_counter()
 
         async def send_with_request_id(message: Message) -> None:
-            nonlocal status
+            nonlocal status, bytes_out
             if message["type"] == "http.response.start":
                 status = int(message["status"])
                 MutableHeaders(scope=message)[REQUEST_ID_HEADER] = request_id
+            elif message["type"] == "http.response.body":
+
+                bytes_out += len(message.get("body", b""))
             await send(message)
 
         try:
             await self.app(scope, receive, send_with_request_id)
         finally:
             duration_ms = (time.perf_counter() - started) * 1000
-            user_id = scope.get("state", {}).get("user_id")
-            logger.info(
-                "request_id=%s agent_id=%s method=%s path=%s status=%d "
-                "user_id=%s duration_ms=%.1f",
-                request_id,
-                self.agent_id,
-                _safe_log_value(scope.get("method", "")),
-                _safe_log_value(scope.get("path", "")),
-                status,
-                user_id or "-",
-                duration_ms,
+            access_logger.info(
+                "http request",
+                extra={
+                    "event": "http.request",
+                    "request_id": request_id,
+                    "method": _safe_log_value(scope.get("method", "")),
+                    "path": normalize_path(
+                        _safe_log_value(scope.get("path", ""))),
+                    "status": status,
+                    "duration_ms": round(duration_ms, 1),
+                    "bytes_out": bytes_out,
+                    # Явно, а не только через ContextFilter: запись должна
+                    # быть самодостаточной в любом обработчике.
+                    "user_id": current_user_id(),
+                    "agent_id": self.agent_id,
+                },
             )
+            set_request_id(None)
 
 
 def install_internal_auth(app: ASGIApp, settings) -> None:
     """Подключить middleware внутренней аутентификации до включения роутеров."""
-    # Порядок add_middleware важен: первый вызов — самый внешний слой.
-    app.add_middleware(RequestContextMiddleware, settings=settings)
     app.add_middleware(InternalAuthMiddleware, settings=settings)
+    app.add_middleware(RequestContextMiddleware, settings=settings)
 
     if settings.INTERNAL_AUTH_MODE == "off":
         logger.warning(
             "INTERNAL_AUTH_MODE=off: внутренняя аутентификация отключена "
-            "(только для локальной разработки/тестов; верните token)"
+            "(только для локальной разработки/тестов; верните token)",
+            extra={"event": "auth.config", "internal_auth_mode": "off"},
         )
