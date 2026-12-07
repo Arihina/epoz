@@ -1,1 +1,39 @@
-Generic single-database configuration.
+# Миграции epoz (Alembic)
+
+Схему БД ведёт только Alembic: приложение не вызывает
+`Base.metadata.create_all()`, поэтому `alembic upgrade head` обязателен перед
+первым запуском.
+
+## Подключение
+
+`migrations/env.py` берёт URL из `app.core.config.settings.db_url`, то есть из
+переменных `DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME` (`.env`).
+`sqlalchemy.url` в `alembic.ini` пустой намеренно.
+
+## Команды
+
+```bash
+alembic upgrade head              # применить все миграции
+alembic downgrade -1              # откатить последнюю
+alembic current                   # текущая ревизия
+alembic history                   # история ревизий
+alembic revision -m "..."         # новая пустая ревизия
+alembic revision --autogenerate -m "..."   # сгенерировать по models.py
+```
+
+Перед `--autogenerate` поднимите PostgreSQL и проверьте, что `alembic current`
+совпадает с `head` — иначе в миграцию попадут лишние diff'ы.
+
+## Таблицы
+
+- `conversations`, `chat_messages`, `message_feedback` — чаты, сообщения,
+  оценки; `chat_messages` также хранит `sources`, `retrieved_chunks`,
+  `model`, `prompt_tokens`, `completion_tokens`.
+- `files` — загруженные пользователем файлы (байты, markdown после MinerU,
+  статус обработки).
+- `generated_documents` — результаты генерации по шаблону (markdown, DOCX-
+  артефакт, статус).
+
+Каскады: удаление чата → сообщения и их фидбэк; удаление сообщения → фидбэк;
+удаление файла → `generated_documents.template_file_id = NULL`; удаление
+чата → `files.conversation_id = NULL`.
